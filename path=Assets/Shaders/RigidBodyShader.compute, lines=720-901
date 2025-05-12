@@ -1,0 +1,241 @@
+#pragma kernel CollisionDetectionResponse
+[numthreads(1024, 1, 1)]
+void CollisionDetectionResponse(uint3 id : SV_DispatchThreadID)
+{
+    uint nodePerObject = nodeCount / numberObj;
+    uint i = id.x;
+    if (i >= nodeCount) return;
+
+    // 안정적인 stacking을 위한 파라미터 조정
+    float minSeparation = 0.15f;                     // 더 작은 분리 거리로 조정
+    float positionCorrectionScale = 0.065f;          // correction scale 감소
+    float minVelocityThreshold = 0.008f;             // 더 낮은 threshold로 미세진동 감소
+    float antiStickingBias = 0.05f;                  // sticking bias 감소
+    float minImpulse = 0.01f;                        // 최소 impulse 감소
+
+    // 자연스러운 충돌을 위한 분리 속도 조정
+    float separationSpeedScale = 1.2f;               // 분리 속도 스케일 감소
+    float initialSeparationBoost = 0.05f;            // 초기 분리 부스트 감소
+
+    // 중력 영향 최적화
+    float gravityScale = 0.85f;                      // stacking시 좀 더 안정적 중력
+    float verticalBounceScale = 0.45f;               // 수직 방향 반발 감소
+
+    // 바닥 normal (y축 위쪽)
+    float3 groundNormal = float3(0, 1, 0);
+    float groundY = 0.0f;
+
+    // 바닥 관련 파라미터 조정
+    float groundCorrectionScale = 0.02f;             // 더 부드러운 바닥 보정
+    float groundDamping = 0.25f;                     // 바닥 댐핑 감소
+    float groundFriction = 0.55f;                    // 바닥 마찰 증가
+    float groundMaxVelocity = 0.025f;                // 바닥 최대 속도 감소
+
+    // 스태킹 안정성을 위한 추가 파라미터
+    float stackingStabilityFactor = 0.85f;           // 스태킹 시 안정화 계수
+    float restVelocityThreshold = 0.003f;            // 정지 상태 속도 임계값
+    float lateralFriction = 0.38f;                   // 측면 마찰 계수
+
+    // 바닥 penetration 및 진동 억제 (개선됨)
+    if (Positions[i].y < groundY)
+    {
+        float penetration = groundY - Positions[i].y;
+        if (penetration > 0.0f)
+        {
+            Positions[i].y = groundY + penetration * (1.0f - groundCorrectionScale);
+
+            if (Velocities[i].y < 0.0f)
+            {
+                Velocities[i].y *= -groundDamping;
+                
+                // 접촉면에 닿을 때 수평 속도 감소
+                Velocities[i].xz *= (1.0f - groundFriction);
+            }
+
+            // 미세 속도 제거로 진동 방지 - 수정됨
+            Velocities[i].x = (abs(Velocities[i].x) < minVelocityThreshold) ? 0.0f : Velocities[i].x;
+            Velocities[i].y = (abs(Velocities[i].y) < minVelocityThreshold) ? 0.0f : Velocities[i].y;
+            Velocities[i].z = (abs(Velocities[i].z) < minVelocityThreshold) ? 0.0f : Velocities[i].z;
+
+            // 바닥 최대 속도 제한
+            Velocities[i] = clamp(Velocities[i], -groundMaxVelocity, groundMaxVelocity);
+        }
+    }
+
+    // 오브젝트-오브젝트 충돌 처리
+    for (uint m = 0; m < numberObj; m++)
+    {
+        for (uint n = m + 1; n < numberObj; n++)
+        {
+            uint obj1 = m;
+            uint obj2 = n;
+
+            BoundingBox boxA = bbMinMax[obj1];
+            BoundingBox boxB = bbMinMax[obj2];
+
+            bool intersect = AABBCollision(boxA, boxB);
+
+            if (intersect)
+            {
+                float mass1 = invMass;
+                float mass2 = invMass;
+                float nodeMassFactor = 1.0f / nodePerObject;
+
+                float3 centerBoxA = (boxA.max + boxA.min) * 0.5f;
+                float3 centerBoxB = (boxB.max + boxB.min) * 0.5f;
+                float3 collisionNormal = normalize(centerBoxA - centerBoxB);
+                
+                // 수직 방향 충돌 감지 (스태킹 관련)
+                float verticalityFactor = abs(dot(collisionNormal, float3(0, 1, 0)));
+                bool isVerticalCollision = verticalityFactor > 0.7f;
+
+                float halfSizeBoxA = length(boxA.max - boxA.min) * 0.5f;
+                float halfSizeBoxB = length(boxB.max - boxB.min) * 0.5f;
+
+                float dis = distance(centerBoxA, centerBoxB);
+                float penetrationDepth = max(0.0f, (halfSizeBoxA + halfSizeBoxB + minSeparation) - dis);
+
+                // position correction (penetration 해결, stacking 개선)
+                if (penetrationDepth > 0)
+                {
+                    // 스태킹 시 더 부드러운 position correction
+                    float correctionModifier = isVerticalCollision ? stackingStabilityFactor : 1.0f;
+                    float3 positionCorrection = penetrationDepth * separationBias * collisionNormal;
+                    positionCorrection *= positionCorrectionScale * correctionModifier;
+
+                    // 초기 분리 부스트 - 수직 방향에서는 완화
+                    if (!isVerticalCollision) {
+                        positionCorrection += collisionNormal * initialSeparationBoost;
+                    }
+
+                    float3 correctionA = -positionCorrection * nodeMassFactor;
+                    float3 correctionB = positionCorrection * nodeMassFactor;
+
+                    float3 newCenterB = centerBoxB + correctionB;
+                    float3 newCenterA = centerBoxA + correctionA;
+
+                    // 스태킹 시 더 부드러운 보정을 위한 알파값 조정
+                    float alpha = dampingPosition * (isVerticalCollision ? 0.25f : 0.35f);
+
+                    // Position update
+                    if ((i >= obj1 * nodePerObject && i < (obj1 + 1) * nodePerObject))
+                    {
+                        float3 node = Positions[i];
+                        float3 relativeOffset = node - centerBoxB;
+                        float3 targetPosition = newCenterA + relativeOffset;
+                        Positions[i] = lerp(node, targetPosition, alpha * separationSpeedScale);
+                    }
+
+                    if ((i >= obj2 * nodePerObject && i < (obj2 + 1) * nodePerObject))
+                    {
+                        float3 node = Positions[i];
+                        float3 relativeOffset = node - centerBoxA;
+                        float3 targetPosition = newCenterB + relativeOffset;
+                        Positions[i] = lerp(node, targetPosition, alpha * separationSpeedScale);
+                    }
+                }
+
+                // 반발력(impulse) 계산 및 velocity update - 개선됨
+                float3 relativeVelocity = randomVelocities[obj1] - randomVelocities[obj2];
+                float velocityAlongNormal = dot(relativeVelocity, collisionNormal);
+
+                if (velocityAlongNormal > 0) return;
+
+                // 스태킹 안정성을 위한 수직 충돌에서의 반발계수 조정
+                float restitutionValue = restitution;
+                if (isVerticalCollision) {
+                    // 수직 충돌 시 반발계수 감소
+                    restitutionValue *= verticalBounceScale;
+                }
+                
+                restitutionValue = clamp(restitutionValue, 0.0f, 0.9f);
+                
+                // 충격량 계산
+                float impulseMagnitude = -(1.0f + restitutionValue) * velocityAlongNormal;
+                impulseMagnitude /= (1.0f / mass1 + 1.0f / mass2);
+                
+                // 충격량 조절 - 스태킹 시 더 부드럽게
+                float dampingVelo = isVerticalCollision ? 
+                    clamp(dampingVelocity * 0.8f, 0.0f, 0.9f) : 
+                    clamp(dampingVelocity * 1.2f, 0.0f, 0.9f);
+                
+                impulseMagnitude *= dampingVelo;
+
+                // 최소 충격량 확보 (수직 방향일 때는 더 작게)
+                float minImpulseValue = isVerticalCollision ? minImpulse * 0.5f : minImpulse;
+                if (abs(impulseMagnitude) < minImpulseValue) {
+                    impulseMagnitude = (impulseMagnitude < 0.0f) ? -minImpulseValue : minImpulseValue;
+                }
+
+                float3 impulse = impulseMagnitude * collisionNormal;
+
+                // 측면 방향 마찰 적용 - 안정적인 스태킹을 위해 중요
+                float3 tangentialVelocity = relativeVelocity - (velocityAlongNormal * collisionNormal);
+                float tangentialSpeed = length(tangentialVelocity);
+                
+                if (tangentialSpeed > restVelocityThreshold) {
+                    float3 tangent = normalize(tangentialVelocity);
+                    float frictionImpulseMag = tangentialSpeed * lateralFriction;
+                    float3 frictionImpulse = -tangent * frictionImpulseMag;
+                    
+                    // 수직 충돌 시 마찰 증가
+                    if (isVerticalCollision) {
+                        frictionImpulse *= 1.5f;
+                    }
+                    
+                    impulse += frictionImpulse;
+                }
+
+                // Velocity update for obj1
+                if (i >= obj1 * nodePerObject && i < (obj1 + 1) * nodePerObject)
+                {
+                    float3 velocityChange = impulse / mass1;
+                    // 수직 충돌 시 속도 변화 완화
+                    if (isVerticalCollision) {
+                        velocityChange *= stackingStabilityFactor;
+                    }
+
+                    Velocities[i] -= velocityChange;
+
+                    // 중력 적용
+                    float3 gravityComponent = gravity * dt * gravityScale;
+                    Velocities[i] += gravityComponent;
+
+                    // 속도 제한 - 더 자연스럽게
+                    float maxVelocity = isVerticalCollision ? 0.25f : 0.35f;
+                    Velocities[i] = clamp(Velocities[i], -maxVelocity, maxVelocity);
+
+                    // 미세한 속도는 0으로 설정 (스태킹 안정성 개선)
+                    if (isVerticalCollision && length(Velocities[i]) < restVelocityThreshold) {
+                        Velocities[i] = float3(0, 0, 0);
+                    }
+                }
+
+                // Velocity update for obj2
+                if (i >= obj2 * nodePerObject && i < (obj2 + 1) * nodePerObject)
+                {
+                    float3 velocityChange = impulse / mass2;
+                    // 수직 충돌 시 속도 변화 완화
+                    if (isVerticalCollision) {
+                        velocityChange *= stackingStabilityFactor;
+                    }
+
+                    Velocities[i] += velocityChange;
+
+                    // 중력 적용
+                    float3 gravityComponent = gravity * dt * gravityScale;
+                    Velocities[i] += gravityComponent;
+
+                    // 속도 제한
+                    float maxVelocity = isVerticalCollision ? 0.25f : 0.35f;
+                    Velocities[i] = clamp(Velocities[i], -maxVelocity, maxVelocity);
+
+                    // 미세한 속도는 0으로 설정 (스태킹 안정성 개선)
+                    if (isVerticalCollision && length(Velocities[i]) < restVelocityThreshold) {
+                        Velocities[i] = float3(0, 0, 0);
+                    }
+                }
+            }
+        }
+    }
+}
